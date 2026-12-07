@@ -5,14 +5,14 @@ ci:
   skip: [ty]
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.3
+    rev: v0.17.6
     hooks:
       - id: ruff-check
         args: [--fix, --unsafe-fixes]
         language_version: python3.11
       - id: ruff-format
   - repo: https://github.com/tox-dev/pyproject-fmt
-    rev: "v2.30.3"
+    rev: "v2.31.4"
     hooks:
       - id: pyproject-fmt
   - repo: https://github.com/google/yamlfmt
@@ -42,7 +42,7 @@ repos:
     hooks:
       - id: mypy
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v0.0.99
+    rev: v1.2.0
     hooks:
       - id: ty
         # --isolated: don't create/update uv.lock or the local .venv
