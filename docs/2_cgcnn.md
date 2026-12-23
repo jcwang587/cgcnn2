@@ -10,7 +10,7 @@ The main idea in CGCNN is to represent the crystal structure by a crystal graph 
 
 Each node $i$ is represented by a feature vector $v_i$, encoding the property of the atom corresponding to node $i$. Similarly, each edge $(i,j)_k$ is represented by a feature vector $u_{(i,j)_k}$ corresponding to the $k$th bond connecting atom $i$ and atom $j$.
 
-The crystal graph is unlike normal graphs since it allows multiple edges between the same pair of end nodes, a characteristic for crystal graphs due to their periodicity, in contrast to molecular graphs.
+Different periodic images of a site can contribute multiple edges. For each central atom, the bundled models take the closest 12 neighbors within 8 Å, keeping pymatgen's order for equal distances. Missing slots use atom index 0 and a distance of 9 Å. Changing this convention changes the inputs to the learned convolution.
 
 <div class="grid" markdown>
 <div id="nacl-viewer" role="img" aria-label="NaCl crystal structure" style="width: 100%; height: 300px;"></div>
@@ -72,42 +72,39 @@ $$
 v_i^{(t+1)} = \text{Conv}\left(v_i^{(t)}, v_j^{(t)}, \mathbf{u}_{(i,j)_k}\right), \quad (i,j)_k \in \mathcal{G}. \tag{1}
 $$
 
-After $R$ convolutions, the network automatically learns the feature vector $v_i^{(R)}$ for each atom by iteratively including its surrounding environment. The pooling layer is then used for producing an overall feature vector $v_c$ for the crystal, which can be represented by a pooling function,
+After $R$ convolutions, mean pooling averages the final features of the $N$ atoms in each crystal. The resulting vector $v_c$ is the descriptor returned by `cgcnn_pred`.
 
 $$
-v_c = \text{Pool}(v_0^{(0)}, v_1^{(0)}, \ldots, v_N^{(0)}, \ldots, v_N^{(R)}) \tag{2}
+v_c = \frac{1}{N} \sum_{i=1}^N v_i^{(R)} \tag{2}
 $$
 
-that is invariant under permutations of atom indices and independent of the choice of unit cell. In this work, a normalized summation is used as the pooling function for simplicity, but other functions can also be used. In addition to the convolutional and pooling layers, two fully connected hidden layers with the depths of $L_1$ and $L_2$ are added to capture the complex mapping between crystal structure and property. Finally, an output layer is used to connect the $L_2$ hidden layer to predict the target property $\hat{y}$.
+The regression head applies Softplus to the descriptor and passes it through one or more fully connected hidden layers with Softplus activations. A linear output layer predicts a single property $\hat{y}$. The default model has three convolutions and one hidden layer after pooling.
 
 ```mermaid
 graph LR
-    A[Embed] --> B[Conv] --> C[Pool] --> D[L1] --> |softplus| E[L2] --> F[Out]
-    E --> |softmax| G[Out]
+    A[Embed] --> B[Graph convolutions] --> C[Mean pooling] --> D[Softplus]
+    D --> E[Linear and Softplus] --> F[Linear output]
 ```
 
-### Convolutional Layer
+### Convolutional layer
 
-The convolutional operation in CGCNN can be expressed as:
-
-$$
-v_i^{(t+1)} = v_i^{(t)} + \sum_{j,k} \sigma\left(z_{(i,j)_k}^{(t)} W_f^{(t)} + b_f^{(t)}\right) \odot g\left(z_{(i,j)_k}^{(t)} W_s^{(t)} + b_s^{(t)}\right) \tag{3}
-$$
+Each bond contributes a gated message. The first batch normalization acts on the projected features of all bonds. Its output splits into the gate and core inputs $a$ and $b$.
 
 $$
-z_{(i,j)_k}^{(t)} = v_i^{(t)} \oplus v_j^{(t)} \oplus u_{(i,j)_k} \tag{4}
+z_{(i,j)_k}^{(t)} = v_i^{(t)} \oplus v_j^{(t)} \oplus u_{(i,j)_k} \tag{3}
 $$
 
-where:
+$$
+[a_{ijk}, b_{ijk}] = \operatorname{BN}_1\left(z_{(i,j)_k}^{(t)} W^{(t)} + c^{(t)}\right) \tag{4}
+$$
 
-- $v_i^{(t)}$ is the feature vector of atom $i$ at layer $t$
-- $\sigma$ is the sigmoid function (gate)
-- $g$ is the softplus activation function for introducing nonlinear coupling between layers
-- $\odot$ is the element-wise multiplication
-- $\oplus$ is the concatenation operation
-- $z_{(i,j)_k}^{(t)}$ is the concatenation of the feature vectors of atom $i$, atom $j$, and the $k$th bond between atom $i$ and atom $j$ at layer $t$
-- $W_f^{(t)}$ and $b_f^{(t)}$ are the learnable weights and biases for the sigmoid function
-- $W_s^{(t)}$ and $b_s^{(t)}$ are the learnable weights and biases for the softplus function
+The second batch normalization acts on the sum of messages for each atom. The residual connection adds the original atom features before the final Softplus.
+
+$$
+v_i^{(t+1)} = g\left(v_i^{(t)} + \operatorname{BN}_2\left(\sum_{j,k} \sigma(a_{ijk}) \odot g(b_{ijk})\right)\right) \tag{5}
+$$
+
+Here $\sigma$ is sigmoid, $g$ is Softplus, $\odot$ denotes element-wise multiplication and $\oplus$ denotes concatenation. The implementation partitions the weight matrix $W$ into three blocks. This lets it project each atom once per role and gather neighbor features without materializing the concatenated tensor for every bond.
 
 ## References
 

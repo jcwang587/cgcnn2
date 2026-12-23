@@ -39,27 +39,19 @@ class ConvLayer(nn.Module):
         Returns:
             torch.Tensor: shape (N, atom_fea_len), atom features after the convolution.
         """
-        n_atoms, n_nbr = nbr_fea_idx.shape
-        # fc_full acts on the concatenation [atom_i, atom_j, bond_ij]. Applying its
-        # three weight blocks separately gives the same result while the two atom
-        # terms are computed once per atom instead of once per neighbor pair, and
-        # the (N, M, 2 * atom_fea_len + nbr_fea_len) concatenation never exists.
-        # index_select gathers the neighbor term with a deterministic backward.
+        # Project each atom once, then gather its contribution to each bond.
         w_self, w_nbr, w_bond = self.fc_full.weight.split(
             [self.atom_fea_len, self.atom_fea_len, self.nbr_fea_len], dim=1
         )
-        nbr_term = F.linear(atom_in_fea, w_nbr).index_select(0, nbr_fea_idx.reshape(-1))
-        gated_fea = (
-            F.linear(atom_in_fea, w_self, self.fc_full.bias).unsqueeze(1)
-            + nbr_term.view(n_atoms, n_nbr, -1)
-            + F.linear(nbr_fea, w_bond)
-        )
-        gated_fea = self.bn1(gated_fea.view(-1, 2 * self.atom_fea_len)).view(
-            n_atoms, n_nbr, 2 * self.atom_fea_len
-        )
-        nbr_filter, nbr_core = gated_fea.chunk(2, dim=2)
-        nbr_summed = (torch.sigmoid(nbr_filter) * self.softplus(nbr_core)).sum(dim=1)
-        return self.softplus(atom_in_fea + self.bn2(nbr_summed))
+        # Project neighbors first to preserve v1.0.1 gradient accumulation order.
+        neighbor = F.linear(atom_in_fea, w_nbr).index_select(0, nbr_fea_idx.flatten())
+        center = F.linear(atom_in_fea, w_self, self.fc_full.bias)
+        pairs = center[:, None] + neighbor.view(*nbr_fea_idx.shape, -1)
+        pairs = pairs + F.linear(nbr_fea, w_bond)
+        pairs = self.bn1(pairs.flatten(0, 1)).view_as(pairs)
+        gate, core = pairs.chunk(2, dim=-1)
+        messages = torch.sigmoid(gate) * self.softplus(core)
+        return self.softplus(atom_in_fea + self.bn2(messages.sum(dim=1)))
 
 
 class CrystalGraphConvNet(nn.Module):

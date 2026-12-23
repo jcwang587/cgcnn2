@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from cgcnn2.cli import cgcnn_ft, cgcnn_pr, cgcnn_tr
@@ -120,6 +121,31 @@ def test_conv_layer_matches_concatenated_linear():
         assert torch.allclose(
             layer(atom_fea, nbr_fea, nbr_fea_idx), expected, atol=1e-5
         )
+
+
+def test_training_gradient_matches_v101():
+    """Keep the v1.0.1 projection order, including the backward accumulation."""
+    torch.manual_seed(42)
+    layer = ConvLayer(8, 4)
+    atoms = torch.randn(10, 8, requires_grad=True)
+    bonds = torch.randn(10, 12, 4)
+    indices = torch.randint(10, (10, 12))
+    inputs = (atoms, *layer.parameters())
+
+    # Independent reference from the released ConvLayer.
+    center, neighbor, bond = layer.fc_full.weight.split([8, 8, 4], dim=1)
+    gathered = F.linear(atoms, neighbor).index_select(0, indices.flatten())
+    pairs = (
+        F.linear(atoms, center, layer.fc_full.bias)[:, None]
+        + gathered.view(10, 12, 16)
+        + F.linear(bonds, bond)
+    )
+    gate, core = layer.bn1(pairs.view(-1, 16)).view(10, 12, 16).chunk(2, dim=2)
+    messages = (torch.sigmoid(gate) * F.softplus(core)).sum(1)
+    reference = F.softplus(atoms + layer.bn2(messages))
+    expected = torch.autograd.grad(reference.sum(), inputs)
+    actual = torch.autograd.grad(layer(atoms, bonds, indices).sum(), inputs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -293,6 +319,31 @@ def test_cli_split_and_epoch_validation():
             parse_arguments(parser, [*base, flag, value])
     with pytest.raises(ValueError, match="Validation set is empty"):
         load_datasets(parse_arguments(parser, [*base, "--valid-ratio", "0.01"]))
+
+
+def test_cli_training_options():
+    parser = cgcnn_tr.build_parser()
+    common = ["--full-set", str(SAMPLE), "--device", "cpu"]
+    current = parse_arguments(
+        parser, [*common, "--epochs", "2", "-b", "8", "--lr", "0.02"]
+    )
+    legacy = parse_arguments(
+        parser, [*common, "--epoch", "2", "-bs", "8", "-lr", "0.02"]
+    )
+    assert current == legacy
+    for option, value in [
+        ("--batch-size", "0"),
+        ("--workers", "-1"),
+        ("--device", "invalid"),
+    ]:
+        with pytest.raises(SystemExit):
+            parse_arguments(parser, [*common, option, value])
+
+
+def test_target_out_of_float32_range(tmp_path):
+    (tmp_path / "id_prop.csv").write_text("sample,1e40\n")
+    with pytest.raises(ValueError, match="float32"):
+        CIFData(tmp_path)
 
 
 def test_cli_requires_validation_labels_but_allows_unlabelled_test_data(tmp_path):

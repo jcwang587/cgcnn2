@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections.abc import Sequence
 import logging
 import math
@@ -5,11 +7,8 @@ import os
 from pathlib import Path
 import random
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import matplotlib.pyplot as plt
-from matplotlib.typing import RcKeyType
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import numpy as np
 import pandas as pd
 import torch
@@ -17,8 +16,12 @@ from torch.utils.data import DataLoader
 
 import cgcnn2
 
-from .data import CIFData, batch_to_device, collate_pool
+from .data import CIFData, GraphData, Item, _cif_ids, batch_to_device, collate_pool
 from .model import CrystalGraphConvNet
+
+if TYPE_CHECKING:
+    import matplotlib.pyplot as plt
+    from matplotlib.typing import RcKeyType
 
 PLOT_RC_PARAMS: dict[RcKeyType, Any] = {
     "font.size": 18,
@@ -68,8 +71,6 @@ def seed_everything(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 def id_prop_gen(cif_dir: str) -> None:
@@ -78,12 +79,16 @@ def id_prop_gen(cif_dir: str) -> None:
 
     Args:
         cif_dir (str): Directory containing the CIF files.
+
+    Raises:
+        ValueError: The directory contains no CIF files.
     """
-    cif_ids = sorted(
-        path.stem for path in Path(cif_dir).glob("*.cif") if path.is_file()
-    )
-    pd.DataFrame({"id": cif_ids, "prop": [0] * len(cif_ids)}).to_csv(
-        f"{cif_dir}/id_prop.csv", index=False, header=False
+    folder = Path(cif_dir)
+    cif_ids = _cif_ids(folder)
+    if not cif_ids:
+        raise ValueError(f"No CIF files found in '{folder}'.")
+    pd.DataFrame({"id": cif_ids, "prop": 0}).to_csv(
+        folder / "id_prop.csv", index=False, header=False
     )
 
 
@@ -119,26 +124,60 @@ def load_checkpoint(model_path: str | os.PathLike[str]) -> dict:
     return checkpoint
 
 
-def input_feature_lengths(dataset: CIFData) -> tuple[int, int]:
+def _validate_graphs(graphs: list[Item]) -> None:
+    """Check external graphs before collation can turn bad indices into cross-crystal edges."""
+    (first_atoms, first_bonds, _), _, _ = graphs[0]
+    for (atoms, bonds, indices), target, name in graphs:
+        tensors = atoms, bonds, indices, target
+        if not all(
+            isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in tensors
+        ):
+            raise TypeError(f"{name}: expected CPU tensors in the precomputed graph")
+        if (atoms.dtype, bonds.dtype, indices.dtype) != (
+            torch.float32,
+            torch.float32,
+            torch.long,
+        ):
+            raise TypeError(
+                f"{name}: expected float32 features and int64 neighbor indices"
+            )
+        if (atoms.ndim, bonds.ndim) != (2, 3) or not atoms.numel() or not bonds.numel():
+            raise ValueError(f"{name}: expected nonempty atom and bond feature tensors")
+        if (
+            atoms.shape[0] != bonds.shape[0]
+            or indices.shape != bonds.shape[:2]
+            or atoms.shape[1] != first_atoms.shape[1]
+            or bonds.shape[1:] != first_bonds.shape[1:]
+            or target.shape != (1,)
+        ):
+            raise ValueError(f"{name}: inconsistent graph dimensions")
+        low, high = torch.aminmax(indices)
+        if low.item() < 0 or high.item() >= len(atoms):
+            raise ValueError(f"{name}: neighbor index outside this crystal")
+
+
+def input_feature_lengths(dataset: GraphData) -> tuple[int, int]:
     """
     Return `(orig_atom_fea_len, nbr_fea_len)` of a dataset, read from its first item.
 
     Args:
-        dataset (CIFData): The dataset.
+        dataset: A CIFData instance or a list of precomputed graphs.
     """
     if not len(dataset):
-        raise ValueError(f"No structures found in {dataset.root_dir}")
+        raise ValueError("No structures found in the dataset.")
+    if not isinstance(dataset, CIFData):
+        _validate_graphs(dataset)
     (atom_fea, nbr_fea, _), _, _ = dataset[0]
     return atom_fea.shape[-1], nbr_fea.shape[-1]
 
 
-def model_from_checkpoint(checkpoint: dict, dataset: CIFData) -> CrystalGraphConvNet:
+def model_from_checkpoint(checkpoint: dict, dataset: GraphData) -> CrystalGraphConvNet:
     """
     Build the model described by a checkpoint's `args` and load its weights.
 
     Args:
         checkpoint (dict): A checkpoint from `load_checkpoint`.
-        dataset (CIFData): A dataset built with the same `atom_init.json` and neighbor
+        dataset: Graphs built with the same `atom_init.json` and neighbor
             settings as the training data; it provides the input feature lengths.
 
     Returns:
@@ -253,6 +292,10 @@ def train(
         model.train()
         train_loss = 0.0
         for batch, targets, _ in train_loader:
+            if len(batch[0]) < 2:
+                raise ValueError(
+                    "Batch normalization needs at least two atoms per training batch."
+                )
             targets = targets.to(device)
             optimizer.zero_grad()
             outputs, _ = model(*batch_to_device(batch, device))
@@ -357,11 +400,21 @@ def predict(
     )
 
 
-def _r2_score(targets: pd.Series, errors: pd.Series) -> float:
-    """R² is undefined for a single observation or a constant target."""
-    if len(targets) < 2 or targets.min() == targets.max():
-        return float("nan")
-    return float(1 - np.sum(errors**2) / np.sum((targets - targets.mean()) ** 2))
+def _metrics(df: pd.DataFrame) -> dict[str, float]:
+    """Use the same regression metrics in logs and plots."""
+    targets = df["true"]
+    errors = targets - df["pred"]
+    squared = errors**2
+    r2 = math.nan
+    if len(targets) > 1 and targets.min() != targets.max():
+        r2 = float(1 - squared.sum() / ((targets - targets.mean()) ** 2).sum())
+    mse = float(squared.mean())
+    return {
+        "MAE": float(errors.abs().mean()),
+        "MSE": mse,
+        "RMSE": math.sqrt(mse),
+        "R2": r2,
+    }
 
 
 def cgcnn_test(
@@ -399,11 +452,13 @@ def cgcnn_test(
     if df["true"].isna().any():
         logging.info("The dataset has no targets; metrics and parity plot are skipped.")
         return
-    errors = df["true"] - df["pred"]
-    mae = np.mean(np.abs(errors))
-    mse = np.mean(errors**2)
-    r2 = _r2_score(df["true"], errors)
-    logging.info(f"MAE: {mae:.4f}, MSE: {mse:.4f}, R2 Score: {r2:.4f}")
+    scores = _metrics(df)
+    logging.info(
+        "MAE: %.4f, MSE: %.4f, R2 Score: %.4f",
+        scores["MAE"],
+        scores["MSE"],
+        scores["R2"],
+    )
 
     plot_hexbin(df, xlabel, ylabel, out_png=plot_file)
     logging.info(f"Hexbin plot has been saved to {plot_file}")
@@ -423,32 +478,35 @@ def cgcnn_test(
 
 def cgcnn_pred(
     model_path: str | os.PathLike[str],
-    full_set: str | os.PathLike[str],
+    full_set: str | os.PathLike[str] | GraphData,
     device: torch.device | str = "cpu",
     batch_size: int = 256,
     num_workers: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Predict the property of every structure in a directory with a trained model.
+    Predict with a trained model, optionally reusing previously built graphs.
 
     Args:
         model_path (str): Path to the checkpoint.
-        full_set (str): Directory with the CIF files and `atom_init.json`; `id_prop.csv`
-            is optional.
+        full_set: A CIF directory, a shared `CIFData` instance or a list of
+            precomputed dataset items. Use the default zero workers to reuse
+            the in-process cache across calls.
         device (torch.device | str): Where to run the model.
         batch_size (int): Crystals per batch.
         num_workers (int): DataLoader worker processes.
 
     Returns:
         predictions (np.ndarray): shape (n,), the predicted property of each crystal, in
-            the order of `id_prop.csv` or sorted by ID without it.
+            input order (sorted by ID for a directory without `id_prop.csv`).
         descriptors (np.ndarray): shape (n, atom_fea_len), the mean atom features of each
             crystal after the convolutions, for downstream analysis.
     """
-    dataset = CIFData(full_set)
+    dataset = (
+        CIFData(full_set) if isinstance(full_set, (str, os.PathLike)) else full_set
+    )
     model = model_from_checkpoint(load_checkpoint(model_path), dataset).to(device)
     loader = DataLoader(
-        dataset,
+        dataset,  # ty: ignore[invalid-argument-type]  # Lists also support map-style loading.
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
@@ -483,26 +541,15 @@ def metrics_text(
     Returns:
         str: One line per metric.
     """
-    errors = df["true"] - df["pred"]
-    values: dict[str, float] = {}
-    for m in metrics:
-        m_lower = m.lower()
-        if m_lower == "mae":
-            values["MAE"] = np.mean(np.abs(errors)) * unit_scale
-        elif m_lower == "mse":
-            values["MSE"] = np.mean(errors**2) * unit_scale**2
-        elif m_lower == "rmse":
-            values["RMSE"] = np.sqrt(np.mean(errors**2)) * unit_scale
-        elif m_lower == "r2":
-            values["R^2"] = _r2_score(df["true"], errors)
-        else:
-            raise ValueError(f"Unsupported metric: {m}")
-
+    values = _metrics(df)
     text_lines: list[str] = []
-    for name, val in values.items():
-        if name == "R^2":
-            text_lines.append(rf"$R^2: {val:.3f}$")
+    for name in dict.fromkeys(metric.upper() for metric in metrics):
+        if name not in values:
+            raise ValueError(f"Unsupported metric: {name}")
+        if name == "R2":
+            text_lines.append(rf"$R^2: {values[name]:.3f}$")
             continue
+        val = values[name] * (unit_scale**2 if name == "MSE" else unit_scale)
         unit_str = ""
         if unit:
             unit_str = (
@@ -539,6 +586,10 @@ def plot_hexbin(
         subfigure_label (str | None): Label written above the metrics.
         out_png (str | None): PNG file to save the figure to.
     """
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+
+    own_figure = ax is None
     with plt.rc_context(PLOT_RC_PARAMS):
         if ax is None:
             fig, ax = plt.subplots(figsize=(8, 6), layout="constrained")
@@ -573,4 +624,8 @@ def plot_hexbin(
         ax.text(0.025, 0.975, text, transform=ax.transAxes, ha="left", va="top")
 
         if out_png is not None:
-            fig.savefig(out_png, format="png", dpi=300, bbox_inches="tight")
+            try:
+                fig.savefig(out_png, format="png", dpi=300, bbox_inches="tight")
+            finally:
+                if own_figure:
+                    plt.close(fig)

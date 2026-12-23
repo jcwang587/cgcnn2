@@ -1,111 +1,60 @@
 """Train a CGCNN model from scratch."""
 
 import argparse
-import logging
-import os
-from pprint import pformat
 
 import torch
 
-from cgcnn2.cli.common import (
-    add_dataset_arguments,
-    add_runtime_arguments,
-    add_training_arguments,
-    load_datasets,
-    make_loader,
-    make_scheduler,
-    parse_arguments,
-)
+from cgcnn2.cli import common
 from cgcnn2.model import CrystalGraphConvNet
-from cgcnn2.utils import (
-    cgcnn_test,
-    input_feature_lengths,
-    seed_everything,
-    setup_logging,
-    target_statistics,
-    train,
-)
+from cgcnn2.utils import input_feature_lengths, seed_everything, target_statistics
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Train a CGCNN model from scratch.")
-    add_dataset_arguments(parser)
+    parser = common.training_parser(__doc__)
+    parser.add_argument(
+        "--learning-rate",
+        "--lr",
+        "-lr",
+        type=float,
+        default=0.01,
+        help="Adam learning rate (default 0.01).",
+    )
     model = parser.add_argument_group("model")
     model.add_argument(
-        "--atom-fea-len",
-        default=64,
-        type=int,
-        help="Hidden features per atom. Default: 64",
+        "--atom-fea-len", type=int, default=64, help="Features per atom (default 64)."
     )
     model.add_argument(
-        "--n-conv", default=3, type=int, help="Convolutional layers. Default: 3"
+        "--n-conv", type=int, default=3, help="Convolutional layers (default 3)."
     )
     model.add_argument(
         "--h-fea-len",
-        default=128,
         type=int,
-        help="Hidden features after pooling. Default: 128",
+        default=128,
+        help="Features after pooling (default 128).",
     )
     model.add_argument(
-        "--n-h", default=1, type=int, help="Hidden layers after pooling. Default: 1"
+        "--n-h", type=int, default=1, help="Hidden layers after pooling (default 1)."
     )
-    training = add_training_arguments(parser)
-    training.add_argument(
-        "-lr",
-        "--learning-rate",
-        default=1e-2,
-        type=float,
-        help="Learning rate. Default: 1e-2",
-    )
-    add_runtime_arguments(parser)
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
-    setup_logging()
-    args = parse_arguments(build_parser(), argv)
-    logging.info(f"Parsed arguments:\n{pformat(vars(args))}")
+    parser = build_parser()
+    args = common.parse_arguments(parser, argv)
+    if min(args.atom_fea_len, args.n_conv, args.h_fea_len, args.n_h) < 1:
+        parser.error("Model dimensions and layer counts must be positive.")
     seed_everything(args.random_seed)
-    output_folder = f"output_{args.job_id}"
-    os.makedirs(output_folder, exist_ok=True)
-
-    train_dataset, valid_dataset, test_dataset = load_datasets(args)
-    orig_atom_fea_len, nbr_fea_len = input_feature_lengths(train_dataset)
+    datasets = common.load_datasets(args)
     model = CrystalGraphConvNet(
-        orig_atom_fea_len,
-        nbr_fea_len,
+        *input_feature_lengths(datasets[0]),
         atom_fea_len=args.atom_fea_len,
         n_conv=args.n_conv,
         h_fea_len=args.h_fea_len,
         n_h=args.n_h,
     ).to(args.device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
-
-    checkpoint_path = os.path.join(output_folder, "best_model.ckpt")
-    train(
-        model,
-        make_loader(train_dataset, args, shuffle=True),
-        make_loader(valid_dataset, args),
-        optimizer,
-        args.device,
-        epochs=args.epoch,
-        checkpoint_path=checkpoint_path,
-        checkpoint_args=vars(args),
-        target_stats=target_statistics(train_dataset),
-        scheduler=make_scheduler(optimizer, args),
-        stop_patience=args.stop_patience or None,
-        bias_temperature=args.bias_temperature,
-    )
-
-    cgcnn_test(
-        model,
-        make_loader(test_dataset, args),
-        args.device,
-        results_file=os.path.join(output_folder, "test_results.csv"),
-        plot_file=os.path.join(output_folder, "parity_plot.png"),
-        axis_limits=args.axis_limits,
-        xlabel=args.xlabel,
-        ylabel=args.ylabel,
+    common.run_training(
+        args, datasets, model, optimizer, vars(args), target_statistics(datasets[0])
     )
 
 

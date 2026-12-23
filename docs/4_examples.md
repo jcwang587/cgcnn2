@@ -35,7 +35,7 @@ uv run --with matminer examples/matbench_dataset.py matbench_log_kvrh data/matbe
 (or `pip install matminer` and run the script with `python`). matminer caches the downloaded file in its package directory unless `MATMINER_DATA` points elsewhere; writing the 132,752 CIF files of `matbench_mp_e_form` takes about two minutes. Training and evaluation then use the regular commands: `cgcnn-tr` evaluates the best checkpoint on the test set when training ends, and `cgcnn-pr` re-evaluates any checkpoint on it. Both write the per-structure predictions as CSV and a parity plot annotated with the MAE, the leaderboard metric, to `output_<job-id>/`. A 30-epoch smoke test:
 
 ```bash
-cgcnn-tr --train-set data/matbench_log_kvrh/train --valid-set data/matbench_log_kvrh/valid --test-set data/matbench_log_kvrh/test --epoch 30 --job-id kvrh
+cgcnn-tr --train-set data/matbench_log_kvrh/train --valid-set data/matbench_log_kvrh/valid --test-set data/matbench_log_kvrh/test --epochs 30 --job-id kvrh
 cgcnn-pr --model-path output_kvrh/best_model.ckpt --full-set data/matbench_log_kvrh/test --job-id kvrh_test
 ```
 
@@ -50,7 +50,7 @@ Blackwell GPUs such as the RTX 5080 need a PyTorch build with CUDA 12.8 or newer
 for task in matbench_mp_e_form matbench_mp_gap matbench_log_kvrh matbench_log_gvrh; do
     uv run --with matminer examples/matbench_dataset.py $task data/$task
     cgcnn-tr --train-set data/$task/train --valid-set data/$task/valid --test-set data/$task/test \
-        --epoch 1e3 --stop-patience 1e2 --learning-rate 1e-2 --lr-patience 20 \
+        --epochs 1e3 --stop-patience 1e2 --lr 1e-2 --lr-patience 20 \
         --batch-size 256 --workers 0 --job-id $task --random-seed 42
 done
 ```
