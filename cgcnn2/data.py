@@ -2,7 +2,6 @@ import atexit
 from collections.abc import Sequence
 import csv
 import functools
-from itertools import accumulate
 import json
 import math
 import os
@@ -43,29 +42,28 @@ def collate_pool(
     """
     graphs, targets, ids = zip(*dataset_list)
     atoms, bonds, neighbors = zip(*graphs)
-    sizes = [len(a) for a in atoms]
-    # Shift each crystal's local neighbor indices into the concatenated batch.
-    offsets = accumulate(sizes, initial=0)
-    indices = torch.cat([idx + start for idx, start in zip(neighbors, offsets)])
-    membership = torch.from_numpy(
-        np.repeat(np.arange(len(sizes), dtype=np.int64), sizes)
-    )
+    sizes = torch.tensor([len(a) for a in atoms], device=neighbors[0].device)
+    membership = torch.repeat_interleave(sizes)
+    # Shift local neighbor indices by the first atom of each crystal in the batch.
+    starts = sizes.cumsum(0) - sizes
+    indices = torch.cat(neighbors) + starts[membership, None]
     batch = torch.cat(atoms), torch.cat(bonds), indices, membership
     return batch, torch.stack(targets), list(ids)
 
 
 def batch_to_device(batch, device) -> tuple[torch.Tensor, ...]:
     """
-    Move the batch tensors produced by `collate_pool` to a device.
+    Move the graph tensors and any training targets to a device.
 
     Args:
-        batch (tuple[torch.Tensor, ...]): (atom_fea, nbr_fea, nbr_fea_idx, crystal_atom_idx)
+        batch (tuple[torch.Tensor, ...]): Tensors from `collate_pool`.
         device (torch.device | str): Target device.
 
     Returns:
         tuple[torch.Tensor, ...]: The same tensors on `device`.
     """
-    return tuple(t.to(device) for t in batch)
+    non_blocking = torch.device(device).type == "cuda"
+    return tuple(t.to(device, non_blocking=non_blocking) for t in batch)
 
 
 class GaussianDistance:
@@ -291,9 +289,9 @@ class CIFData(Dataset):
         crystal = self.structure(index)
         cif_id, target = self.id_prop_data[index]
         edges = _neighbors(crystal, cif_id, self.gdf, self.max_num_nbr, self.radius)
-        atoms = np.stack([self.ari.get_atom_fea(z) for z in crystal.atomic_numbers])
-        graph = (torch.as_tensor(atoms, dtype=torch.float32), *edges)
-        return graph, torch.tensor([target], dtype=torch.float32), cif_id
+        features = [self.ari.get_atom_fea(z) for z in crystal.atomic_numbers]
+        atoms = torch.from_numpy(np.asarray(features, dtype=np.float32))
+        return (atoms, *edges), torch.tensor([target], dtype=torch.float32), cif_id
 
 
 GraphData = CIFData | list[Item]

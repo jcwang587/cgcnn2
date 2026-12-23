@@ -296,9 +296,9 @@ def train(
                 raise ValueError(
                     "Batch normalization needs at least two atoms per training batch."
                 )
-            targets = targets.to(device)
+            *inputs, targets = batch_to_device((*batch, targets), device)
             optimizer.zero_grad()
-            outputs, _ = model(*batch_to_device(batch, device))
+            outputs, _ = model(*inputs)
             loss = (outputs - (targets - mean) / std) ** 2
             if bias_temperature > 0:
                 loss = loss * torch.exp(-targets / bias_temperature)
@@ -402,8 +402,8 @@ def predict(
 
 def _metrics(df: pd.DataFrame) -> dict[str, float]:
     """Use the same regression metrics in logs and plots."""
-    targets = df["true"]
-    errors = targets - df["pred"]
+    targets = df["true"].astype(float)
+    errors = targets - df["pred"].astype(float)
     squared = errors**2
     r2 = math.nan
     if len(targets) > 1 and targets.min() != targets.max():
@@ -603,12 +603,8 @@ def plot_hexbin(
         ax.set_ylabel(ylabel)
         ax.set_box_aspect(1)
 
-        # y = x reference line over the current limits
-        xlim, ylim = ax.get_xlim(), ax.get_ylim()
-        min_val, max_val = min(xlim[0], ylim[0]), max(xlim[1], ylim[1])
-        ax.plot([min_val, max_val], [min_val, max_val], "--", color="grey", linewidth=2)
-        ax.set_xlim(xlim)
-        ax.set_ylim(ylim)
+        # Draw y = x without expanding the data limits, including on log-log axes.
+        ax.axline((1, 1), (2, 2), transform=ax.transData, ls="--", color="grey", lw=2)
 
         # density colorbar inside the plot
         cax = inset_axes(

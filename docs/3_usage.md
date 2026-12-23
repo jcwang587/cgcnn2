@@ -12,6 +12,8 @@ cgcnn-ft --model-path output_train/best_model.ckpt --full-set examples/data/samp
 
 The sample demonstrates the commands. Use an independent test set to assess generalization. Run each command with `--help` for its options. Use `atom-gen` inside a dataset directory to copy the bundled features. `id-gen` creates placeholder targets of zero. Replace those values before training, or omit `id_prop.csv` for unlabeled prediction.
 
+For a single prediction pass over many CIF files, try `cgcnn-pr` with `--workers 4` (`num_workers=4` in `cgcnn_pred`). Workers parse CIFs and build graphs in parallel on the CPU. Compare the total runtime with the default of 0 on your machine. Each worker starts a separate process with its own cache, so keep 0 for small datasets or to reuse cached graphs across models or training epochs.
+
 The CLIs still generate a parity plot when every target is available. In v1.1, remove `--axis-limits` (`-al`), `--xlabel` (`-x`) and `--ylabel` (`-y`) from shell scripts. For custom plots, pass `axis_limits`, `xlabel` and `ylabel` to the Python function `cgcnn_test`. Use complete option names or listed aliases in commands. The parser rejects abbreviated long options.
 
 ## Python API
