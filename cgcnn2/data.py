@@ -3,6 +3,7 @@ from collections.abc import Callable
 import csv
 import functools
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -181,6 +182,40 @@ def _crystal_graph(crystal, cif_id, ari, gdf, max_num_nbr, radius):
     return atom_fea, nbr_fea, nbr_fea_idx
 
 
+def _read_id_prop(path: str) -> list[tuple[str, float]]:
+    """Read literal CIF identifiers and numeric targets, including NaN for prediction."""
+    rows: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        for row in reader:
+            if not row:
+                continue
+            location = f"{path}:{reader.line_num}"
+            if len(row) != 2:
+                raise ValueError(f"{location}: expected a CIF ID and a target")
+            cif_id, value = row
+            # A CIF ID is a filename stem, even when the CSV came from another OS.
+            if (
+                not cif_id.strip()
+                or cif_id in {".", ".."}
+                or any(char in cif_id for char in "/\\:\0")
+            ):
+                raise ValueError(f"{location}: invalid CIF ID {cif_id!r}")
+            key = os.path.normcase(cif_id)
+            if key in seen:
+                raise ValueError(f"{location}: duplicate CIF ID {cif_id!r}")
+            seen.add(key)
+            try:
+                target = float(value)
+            except ValueError as exc:
+                raise ValueError(f"{location}: invalid target {value!r}") from exc
+            if math.isinf(target):
+                raise ValueError(f"{location}: target cannot be infinite")
+            rows.append((cif_id, target))
+    return rows
+
+
 class CIFData(Dataset):
     """
     Crystal structures stored as CIF files in one directory.
@@ -223,21 +258,20 @@ class CIFData(Dataset):
         step=0.2,
         cache_size=None,
     ):
-        assert os.path.isdir(root_dir), f"{root_dir} is not a directory"
+        if not os.path.isdir(root_dir):
+            raise NotADirectoryError(f"{root_dir} is not a directory")
         self.root_dir = root_dir
         self.max_num_nbr, self.radius = max_num_nbr, radius
         id_prop_file = os.path.join(root_dir, "id_prop.csv")
         if os.path.isfile(id_prop_file):
-            with open(id_prop_file) as f:
-                self.id_prop_data = [
-                    (row[0], float(row[1])) for row in csv.reader(f) if row
-                ]
+            self.id_prop_data = _read_id_prop(id_prop_file)
         else:
-            self.id_prop_data = sorted(
-                (name[:-4], float("nan"))
-                for name in os.listdir(root_dir)
-                if name.endswith(".cif")
-            )
+            with os.scandir(root_dir) as entries:
+                self.id_prop_data = sorted(
+                    (entry.name[:-4], float("nan"))
+                    for entry in entries
+                    if entry.name.endswith(".cif") and entry.is_file()
+                )
         self.ari = AtomInitializer(os.path.join(root_dir, "atom_init.json"))
         self.gdf = GaussianDistance(dmin=dmin, dmax=radius, step=step)
         self.cache_size = cache_size
@@ -289,6 +323,7 @@ def full_set_split(
 
     The CIF files are copied into three temporary directories that are removed when
     the process exits. The test set receives whatever the two ratios leave.
+    IDs must be unique across the two source directories.
 
     Args:
         full_set_dir (str): The dataset to split.
@@ -301,11 +336,12 @@ def full_set_split(
     Returns:
         tuple[str, str, str]: The train, valid and test directories.
     """
-    df = pd.read_csv(
-        os.path.join(full_set_dir, "id_prop.csv"),
-        header=None,
-        names=["cif_id", "property"],
-    )
+    if not (train_ratio >= 0 and valid_ratio >= 0 and train_ratio + valid_ratio <= 1):
+        raise ValueError(
+            "Train and validation ratios must be nonnegative and sum to at most 1."
+        )
+    rows = _read_id_prop(os.path.join(full_set_dir, "id_prop.csv"))
+    df = pd.DataFrame(rows, columns=["cif_id", "property"])
     rng = np.random.default_rng(random_seed)
     df = df.sample(frac=1.0, random_state=rng).reset_index(drop=True)
     n_train, n_valid = int(len(df) * train_ratio), int(len(df) * valid_ratio)
@@ -315,11 +351,12 @@ def full_set_split(
         [(df[n_train + n_valid :], full_set_dir)],
     ]
     if train_force_dir is not None:
-        df_force = pd.read_csv(
-            os.path.join(train_force_dir, "id_prop.csv"),
-            header=None,
-            names=["cif_id", "property"],
-        )
+        forced = _read_id_prop(os.path.join(train_force_dir, "id_prop.csv"))
+        full_ids = {os.path.normcase(cif_id) for cif_id, _ in rows}
+        for cif_id, _ in forced:
+            if os.path.normcase(cif_id) in full_ids:
+                raise ValueError(f"Full and forced training sets overlap at {cif_id!r}")
+        df_force = pd.DataFrame(forced, columns=["cif_id", "property"])
         splits[0].append((df_force, train_force_dir))
 
     temp_dirs = []
@@ -330,7 +367,10 @@ def full_set_split(
             for cif_id in part["cif_id"]:
                 shutil.copy(os.path.join(source_dir, f"{cif_id}.cif"), temp_dir)
         pd.concat([part for part, _ in parts]).to_csv(
-            os.path.join(temp_dir, "id_prop.csv"), index=False, header=False
+            os.path.join(temp_dir, "id_prop.csv"),
+            index=False,
+            header=False,
+            na_rep="nan",
         )
         shutil.copy(os.path.join(full_set_dir, "atom_init.json"), temp_dir)
         temp_dirs.append(temp_dir)
