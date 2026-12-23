@@ -1,7 +1,8 @@
 from collections.abc import Sequence
-import glob
 import logging
+import math
 import os
+from pathlib import Path
 import random
 import sys
 from typing import Any
@@ -78,9 +79,9 @@ def id_prop_gen(cif_dir: str) -> None:
     Args:
         cif_dir (str): Directory containing the CIF files.
     """
-    cif_ids = [
-        os.path.basename(cif).split(".")[0] for cif in glob.glob(f"{cif_dir}/*.cif")
-    ]
+    cif_ids = sorted(
+        path.stem for path in Path(cif_dir).glob("*.cif") if path.is_file()
+    )
     pd.DataFrame({"id": cif_ids, "prop": [0] * len(cif_ids)}).to_csv(
         f"{cif_dir}/id_prop.csv", index=False, header=False
     )
@@ -125,6 +126,8 @@ def input_feature_lengths(dataset: CIFData) -> tuple[int, int]:
     Args:
         dataset (CIFData): The dataset.
     """
+    if not len(dataset):
+        raise ValueError(f"No structures found in {dataset.root_dir}")
     (atom_fea, nbr_fea, _), _, _ = dataset[0]
     return atom_fea.shape[-1], nbr_fea.shape[-1]
 
@@ -168,11 +171,13 @@ def target_statistics(dataset: CIFData) -> tuple[float, float]:
         dataset (CIFData): The dataset, usually the training set.
     """
     targets = np.array([target for _, target in dataset.id_prop_data])
+    if not targets.size or not np.isfinite(targets).all():
+        raise ValueError("Training requires a finite target for every structure.")
     mean, std = float(targets.mean()), float(targets.std())
-    if not std > 0:  # NaN without targets, 0 when they are all equal
-        raise ValueError(
-            "The targets are missing or all equal, so they cannot be standardized."
-        )
+    if targets.min() == targets.max() or not (
+        0 < std < math.inf and math.isfinite(mean)
+    ):
+        raise ValueError("Training targets must vary and have finite statistics.")
     return mean, std
 
 
@@ -237,6 +242,10 @@ def train(
             `exp(-target / bias_temperature)` in the loss and in the validation MAE, so
             that structures with low targets (low energies) weigh more.
     """
+    if epochs < 1:
+        raise ValueError("Training requires at least one epoch.")
+    if not len(train_loader) or not len(valid_loader):
+        raise ValueError("Training and validation loaders must both contain batches.")
     mean, std = target_stats
     best_valid_mae = float("inf")
     epochs_without_improvement = 0
@@ -251,9 +260,12 @@ def train(
             if bias_temperature > 0:
                 loss = loss * torch.exp(-targets / bias_temperature)
             loss = loss.mean()
+            batch_loss = loss.item()
+            if not math.isfinite(batch_loss):
+                raise ValueError(f"Non-finite training loss at epoch {epoch}.")
             loss.backward()
             optimizer.step()
-            train_loss += loss.item()
+            train_loss += batch_loss
         train_loss /= len(train_loader)
 
         predictions, _, targets, _ = predict(model, valid_loader, device)
@@ -261,6 +273,13 @@ def train(
         if bias_temperature > 0:
             errors = errors * np.exp(-targets / bias_temperature)
         valid_mae = float(errors.mean())
+        # A finite first MAE guarantees this run writes its own checkpoint, even
+        # when a previous job left a file at the same path.
+        if not math.isfinite(valid_mae):
+            raise ValueError(
+                f"Non-finite validation MAE at epoch {epoch}. "
+                "Check the validation targets, predictions and weights."
+            )
         if scheduler is not None:
             scheduler.step(valid_mae)
         learning_rates = [group["lr"] for group in optimizer.param_groups]
@@ -294,7 +313,7 @@ def train(
                 )
                 break
     logging.info("Training complete.")
-    model.load_state_dict(torch.load(checkpoint_path, weights_only=True)["state_dict"])
+    model.load_state_dict(load_checkpoint(checkpoint_path)["state_dict"])
 
 
 # ----------------------------------------------------------------------
@@ -328,12 +347,21 @@ def predict(
             descriptors.append(crys_fea.cpu().numpy())
             targets.append(target.numpy().ravel())
             cif_ids.extend(cif_id)
+    if not predictions:
+        raise ValueError("Prediction requires at least one batch.")
     return (
         np.concatenate(predictions),
         np.concatenate(descriptors),
         np.concatenate(targets),
         cif_ids,
     )
+
+
+def _r2_score(targets: pd.Series, errors: pd.Series) -> float:
+    """R² is undefined for a single observation or a constant target."""
+    if len(targets) < 2 or targets.min() == targets.max():
+        return float("nan")
+    return float(1 - np.sum(errors**2) / np.sum((targets - targets.mean()) ** 2))
 
 
 def cgcnn_test(
@@ -374,7 +402,7 @@ def cgcnn_test(
     errors = df["true"] - df["pred"]
     mae = np.mean(np.abs(errors))
     mse = np.mean(errors**2)
-    r2 = 1 - np.sum(errors**2) / np.sum((df["true"] - df["true"].mean()) ** 2)
+    r2 = _r2_score(df["true"], errors)
     logging.info(f"MAE: {mae:.4f}, MSE: {mse:.4f}, R2 Score: {r2:.4f}")
 
     plot_hexbin(df, xlabel, ylabel, out_png=plot_file)
@@ -466,9 +494,7 @@ def metrics_text(
         elif m_lower == "rmse":
             values["RMSE"] = np.sqrt(np.mean(errors**2)) * unit_scale
         elif m_lower == "r2":
-            values["R^2"] = 1 - np.sum(errors**2) / np.sum(
-                (df["true"] - df["true"].mean()) ** 2
-            )
+            values["R^2"] = _r2_score(df["true"], errors)
         else:
             raise ValueError(f"Unsupported metric: {m}")
 

@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-tlfc",
         "--train-last-fc",
         action="store_true",
-        help="Fine-tune only the output layer instead of all fully connected layers.",
+        help="Apply --lr-fc and --reset only to the output layer. Other layers use --lr-non-fc.",
     )
     training.add_argument(
         "-lrfc",
@@ -114,12 +114,12 @@ def main(argv: list[str] | None = None) -> None:
         make_loader(valid_dataset, args),
         optimizer,
         args.device,
-        epochs=int(args.epoch),
+        epochs=args.epoch,
         checkpoint_path=checkpoint_path,
         checkpoint_args=checkpoint["args"],
         target_stats=target_stats,
         scheduler=make_scheduler(optimizer, args),
-        stop_patience=int(args.stop_patience) if args.stop_patience else None,
+        stop_patience=args.stop_patience or None,
         bias_temperature=args.bias_temperature,
     )
 

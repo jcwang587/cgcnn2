@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import math
 import os
 
 import torch
@@ -43,9 +44,8 @@ def add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "-tr",
         "--test-ratio",
-        default=0.2,
         type=float,
-        help="Fraction of the full set used for testing. Default: 0.2",
+        help="Expected test fraction. Defaults to the remainder after training and validation.",
     )
     group.add_argument(
         "-trfs",
@@ -60,26 +60,34 @@ def add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _epoch_count(value: str) -> int:
+    """Allow scientific notation in job scripts without truncating fractions."""
+    count = float(value)
+    if not count.is_integer() or count < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return int(count)
+
+
 def add_training_arguments(parser: argparse.ArgumentParser) -> argparse._ArgumentGroup:
     group = parser.add_argument_group("training")
     group.add_argument(
         "-e",
         "--epoch",
         default=1000,
-        type=float,
+        type=_epoch_count,
         help="Number of epochs. Default: 1000",
     )
     group.add_argument(
         "-sp",
         "--stop-patience",
-        type=float,
+        type=_epoch_count,
         help="Epochs without validation improvement before training stops. Default: no early stopping",
     )
     group.add_argument(
         "-lrp",
         "--lr-patience",
         default=0,
-        type=float,
+        type=_epoch_count,
         help="Epochs without validation improvement before the learning rate is reduced. Default: 0 (no scheduler)",
     )
     group.add_argument(
@@ -162,11 +170,19 @@ def parse_arguments(
     args.device = torch.device(
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    if (
-        hasattr(args, "train_ratio")
-        and abs(args.train_ratio + args.valid_ratio + args.test_ratio - 1.0) > 1e-6
-    ):
-        logging.warning("Train ratio + Valid ratio + Test ratio != 1.0")
+    if hasattr(args, "epoch") and args.epoch < 1:
+        parser.error("--epoch must be at least 1")
+    if args.full_set and hasattr(args, "train_ratio"):
+        remainder = 1 - (args.train_ratio + args.valid_ratio)
+        if args.test_ratio is None:
+            args.test_ratio = remainder
+        if not (
+            args.test_ratio > 0
+            and math.isclose(args.test_ratio, remainder, abs_tol=1e-6)
+        ):
+            parser.error(
+                "Test ratio must be positive and all three ratios must sum to 1."
+            )
     return args
 
 
@@ -177,15 +193,25 @@ def load_datasets(args: argparse.Namespace) -> tuple[CIFData, CIFData, CIFData]:
             args.full_set, args.train_ratio, args.valid_ratio, args.train_force_set
         )
     elif args.train_set and args.valid_set and args.test_set and not args.full_set:
+        if args.train_force_set:
+            raise SystemExit("--train-force-set requires --full-set.")
         train_dir, valid_dir, test_dir = args.train_set, args.valid_set, args.test_set
     else:
         parser_error = "Provide either --full-set or all of --train-set, --valid-set and --test-set."
         raise SystemExit(parser_error)
-    return (
+    datasets = (
         CIFData(train_dir, cache_size=args.cache_size),
         CIFData(valid_dir),
         CIFData(test_dir),
     )
+    for name, dataset in zip(("Training", "Validation", "Test"), datasets):
+        if not len(dataset):
+            raise ValueError(f"{name} set is empty. Check dataset sizes and ratios.")
+        if name != "Test" and any(
+            not math.isfinite(value) for _, value in dataset.id_prop_data
+        ):
+            raise ValueError(f"{name} requires a finite target for every structure.")
+    return datasets
 
 
 def make_loader(
@@ -207,7 +233,7 @@ def make_scheduler(
     """ReduceLROnPlateau when --lr-patience is positive, else None."""
     if args.lr_patience <= 0:
         return None
-    patience = int(args.lr_patience)
+    patience = args.lr_patience
     logging.info(
         f"[Scheduler] ReduceLROnPlateau: factor={args.lr_factor}, patience={patience}"
     )

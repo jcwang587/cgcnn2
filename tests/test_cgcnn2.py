@@ -10,7 +10,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from cgcnn2.cli import cgcnn_ft, cgcnn_pr, cgcnn_tr
-from cgcnn2.data import CIFData, collate_pool
+from cgcnn2.cli.common import load_datasets, parse_arguments
+from cgcnn2.data import CIFData, collate_pool, full_set_split
 from cgcnn2.model import ConvLayer, CrystalGraphConvNet
 from cgcnn2.pretrained_models import (
     BAND_GAP_MODEL,
@@ -20,6 +21,7 @@ from cgcnn2.pretrained_models import (
 )
 from cgcnn2.utils import (
     cgcnn_pred,
+    id_prop_gen,
     load_checkpoint,
     metrics_text,
     model_from_checkpoint,
@@ -187,7 +189,8 @@ def test_target_statistics_needs_varying_targets(tmp_path):
     shutil.copy(SAMPLE / "atom_init.json", tmp_path)
     with pytest.raises(ValueError):  # no id_prop.csv, so the targets are missing
         target_statistics(CIFData(tmp_path))
-    (tmp_path / "id_prop.csv").write_text("1000041,1.5\n1000050,1.5\n1101051,1.5\n")
+    # Rounding of the mean can make the computed standard deviation nonzero.
+    (tmp_path / "id_prop.csv").write_text("1000041,0.1\n1000050,0.1\n1101051,0.1\n")
     with pytest.raises(ValueError):  # all targets are equal
         target_statistics(CIFData(tmp_path))
 
@@ -233,3 +236,102 @@ def test_metrics_text_scales_squared_units():
     df = pd.DataFrame({"true": [0.0, 0.0], "pred": [0.003, -0.003]})  # eV
     text = metrics_text(df, metrics=("mae", "mse", "rmse"), unit="meV", unit_scale=1000)
     assert "MAE}: 3.000" in text and "RMSE}: 3.000" in text and "MSE}: 9.000" in text
+
+
+def test_literal_cif_ids_survive_generation_and_split(tmp_path):
+    ids = ["001", "1", "NA", "Si.1", "Si.2", "a,b"]
+    for cif_id in ids:
+        (tmp_path / f"{cif_id}.cif").write_text(cif_id)
+    (tmp_path / "ignored.cif").mkdir()
+    shutil.copy(SAMPLE / "atom_init.json", tmp_path)
+    id_prop_gen(str(tmp_path))
+    assert CIFData(tmp_path).id_prop_data == [(name, 0.0) for name in ids]
+
+    forced = tmp_path / "forced"
+    forced.mkdir()
+    (forced / "002.cif").write_text("002")
+    (forced / "id_prop.csv").write_text("002,1.5\n")
+    splits = full_set_split(str(tmp_path), 0.5, 0.25, str(forced))
+    rows = [CIFData(directory).id_prop_data for directory in splits]
+    assert [len(group) for group in rows] == [4, 1, 2]
+    assert rows[0][-1] == ("002", 1.5)
+    assert sorted(name for group in rows for name, _ in group) == sorted(ids + ["002"])
+    for directory, group in zip(splits, rows):
+        for name, _ in group:
+            assert (Path(directory) / f"{name}.cif").read_text() == name
+
+
+@pytest.mark.parametrize("bad_id", ["../a", r"..\a", "/a", "C:a", ""])
+def test_reject_path_like_ids(tmp_path, bad_id):
+    (tmp_path / "id_prop.csv").write_text(f"{bad_id},1\n")
+    with pytest.raises(ValueError, match="invalid CIF ID"):
+        CIFData(tmp_path)
+
+
+def test_duplicate_ids_and_forced_overlap_are_rejected(tmp_path):
+    (tmp_path / "id_prop.csv").write_text("a,1\na,2\n")
+    with pytest.raises(ValueError, match="duplicate CIF ID"):
+        full_set_split(str(tmp_path), 0.6, 0.2)
+    with pytest.raises(ValueError, match="overlap"):
+        full_set_split(str(SAMPLE), 0.6, 0.2, str(SAMPLE))
+
+
+@pytest.mark.parametrize("ratios", [(-0.1, 0.2), (0.8, 0.3), (0.6, float("nan"))])
+def test_invalid_ratios(ratios):
+    with pytest.raises(ValueError, match="ratios"):
+        full_set_split(str(SAMPLE), *ratios)
+
+
+def test_cli_split_and_epoch_validation():
+    parser = cgcnn_tr.build_parser()
+    base = ["--full-set", str(SAMPLE), "--train-ratio", "0.7"]
+    args = parse_arguments(parser, [*base, "--epoch", "1e3", "--stop-patience", "1e2"])
+    assert (args.epoch, args.stop_patience) == (1000, 100)
+    assert args.test_ratio == pytest.approx(0.1)
+    for flag, value in [("--epoch", "0"), ("--epoch", "1.5"), ("--test-ratio", "0.5")]:
+        with pytest.raises(SystemExit):
+            parse_arguments(parser, [*base, flag, value])
+    with pytest.raises(ValueError, match="Validation set is empty"):
+        load_datasets(parse_arguments(parser, [*base, "--valid-ratio", "0.01"]))
+
+
+def test_cli_requires_validation_labels_but_allows_unlabelled_test_data(tmp_path):
+    shutil.copy(SAMPLE / "atom_init.json", tmp_path)
+    shutil.copy(SAMPLE / "1000041.cif", tmp_path)
+    base = ["--train-set", str(SAMPLE), "--test-set", str(tmp_path), "--valid-set"]
+    with pytest.raises(ValueError, match="Validation requires a finite target"):
+        load_datasets(parse_arguments(cgcnn_tr.build_parser(), [*base, str(tmp_path)]))
+    _, _, test = load_datasets(
+        parse_arguments(cgcnn_tr.build_parser(), [*base, str(SAMPLE)])
+    )
+    assert np.isnan(test.id_prop_data[0][1])
+
+
+@pytest.mark.parametrize("epochs, message", [(0, "epoch"), (1, "validation MAE")])
+def test_failed_training_never_loads_a_stale_checkpoint(tmp_path, epochs, message):
+    path = tmp_path / "best.ckpt"
+    path.write_bytes(b"from a previous run")
+    dataset = CIFData(SAMPLE)
+    validation = CIFData(SAMPLE)
+    validation.id_prop_data = [("1000041", float("nan"))]
+    model = CrystalGraphConvNet(92, 41, atom_fea_len=8, h_fea_len=8)
+    with pytest.raises(ValueError, match=message):
+        train(
+            model,
+            DataLoader(dataset, batch_size=10, collate_fn=collate_pool),
+            DataLoader(validation, collate_fn=collate_pool),
+            torch.optim.Adam(model.parameters()),
+            "cpu",
+            epochs=epochs,
+            checkpoint_path=str(path),
+            checkpoint_args={},
+            target_stats=target_statistics(dataset),
+        )
+    assert path.read_bytes() == b"from a previous run"
+
+
+@pytest.mark.parametrize("targets", [[1.0], [1.0, 1.0]])
+def test_r2_undefined_for_constant_targets(targets):
+    df = pd.DataFrame({"true": targets, "pred": [0.0] * len(targets)})
+    with np.errstate(divide="raise", invalid="raise"):
+        assert "R^2: nan" in metrics_text(df)

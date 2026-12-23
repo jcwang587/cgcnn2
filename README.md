@@ -8,7 +8,6 @@ A maintained reproduction of the Crystal Graph Convolutional Neural Network ([CG
 - **Train** a model on your own dataset with `cgcnn-tr`.
 - **Predict** material properties with a trained model with `cgcnn-pr`.
 - **Fine-tune** a trained model on a new dataset with `cgcnn-ft`.
-- **Extract** crystal descriptors for downstream tasks with `cgcnn_pred`.
 
 ## Installation
 
