@@ -28,9 +28,9 @@ To input material structures into CGCNN, you need to define a custom dataset. Be
 Organize these files in a directory (`root_dir`) with the following structure:
 
 1. `id_prop.csv` (optional for prediction):
-   A CSV with two columns, the first column is a unique material ID, and the second column is the corresponding target property value.
+   A headerless CSV with a unique material ID and a numeric target on each row. IDs are filename stems, so `001` and `Si.1` refer to `001.cif` and `Si.1.cif`. Paths and duplicate IDs are rejected.
 1. `atom_init.json`:
-   A `JSON` file that provides the initialization vector for each element. You can use the example at `/cgcnn2/asset/atom_init.json` from the original CGCNN repository; it should work for most applications.
+   A JSON file that provides the initialization vector for each element. For the bundled models, run `atom-gen` in your data directory to copy the packaged file.
 1. `CIF` files:
    One `.cif` file per material, named `ID.cif`, where `ID` matches the entries in `id_prop.csv`.
 
@@ -47,9 +47,9 @@ from torch.utils.data import DataLoader
 
 loader = DataLoader(
     dataset,
-    batch_size=args.batch_size,
+    batch_size=256,
     shuffle=False,
-    num_workers=args.workers,
+    num_workers=0,
     collate_fn=collate_pool,
 )
 ```
@@ -60,10 +60,11 @@ A checkpoint holds the model weights and the hyperparameters of the architecture
 
 ```python
 import torch
+from cgcnn2.pretrained_models import FORMATION_ENERGY_MODEL
 from cgcnn2.utils import load_checkpoint, model_from_checkpoint
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-checkpoint = load_checkpoint("formation-energy-per-atom.pth.tar")
+checkpoint = load_checkpoint(FORMATION_ENERGY_MODEL)
 model = model_from_checkpoint(checkpoint, dataset).to(device)
 ```
 
@@ -93,6 +94,10 @@ predictions, descriptors = cgcnn_pred(
 Both arrays follow the order of `id_prop.csv`, or the sorted IDs of the CIF files when there is none.
 
 ## Training Options
+
+Training and validation require finite targets. When splitting `--full-set`, choose ratios that leave at least one structure in each set. The test set receives the remainder. If you specify `--test-ratio`, the three ratios must sum to 1. Additional structures in `--train-force-set` must have IDs distinct from those in `--full-set`.
+
+During fine-tuning, `--train-last-fc` applies `--lr-fc` and any requested `--reset` only to the output layer. The remaining layers still use `--lr-non-fc` (default 0.001).
 
 You can view the training hyperparameters by using the `--help` flag with both the `cgcnn-tr` and `cgcnn-ft` commands.
 Most of the hyperparameters are shared between these two scripts, including:
