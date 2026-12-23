@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from cgcnn2.cli import cgcnn_ft, cgcnn_pr, cgcnn_tr
@@ -25,6 +26,7 @@ from cgcnn2.utils import (
     load_checkpoint,
     metrics_text,
     model_from_checkpoint,
+    plot_hexbin,
     predict,
     standardize_output,
     target_statistics,
@@ -40,6 +42,7 @@ def test_dataset_items_and_cache():
     (atom_fea, nbr_fea, nbr_fea_idx), target, cif_id = dataset[0]
     n_atoms = atom_fea.shape[0]
     assert atom_fea.shape == (n_atoms, 92)
+    assert atom_fea.dtype == torch.float32
     assert nbr_fea.shape == (n_atoms, 12, 41)
     assert nbr_fea_idx.shape == (n_atoms, 12)
     assert nbr_fea_idx.max() < n_atoms
@@ -63,14 +66,18 @@ def test_dataset_without_targets(tmp_path):
 
 def test_collate_and_pooling():
     dataset = CIFData(SAMPLE)
-    (atom_fea, nbr_fea, nbr_fea_idx, crystal_atom_idx), target, cif_ids = collate_pool(
-        [dataset[i] for i in range(3)]
-    )
-    sizes = [dataset[i][0][0].shape[0] for i in range(3)]
+    items = [dataset[i] for i in range(3)]
+    # CPU graphs must stay on the CPU even if the default device is elsewhere.
+    with torch.device("meta"):
+        batch, target, cif_ids = collate_pool(items)
+    atom_fea, nbr_fea, nbr_fea_idx, crystal_atom_idx = batch
+    sizes = [len(item[0][0]) for item in items]
     assert atom_fea.shape[0] == nbr_fea.shape[0] == nbr_fea_idx.shape[0] == sum(sizes)
     assert crystal_atom_idx.tolist() == [
         i for i, n in enumerate(sizes) for _ in range(n)
     ]
+    for i, indices in enumerate(nbr_fea_idx.split(sizes)):
+        assert torch.equal(indices - sum(sizes[:i]), items[i][0][2])
     assert target.shape == (3, 1) and len(cif_ids) == 3
 
     model = CrystalGraphConvNet(92, 41)
@@ -120,6 +127,31 @@ def test_conv_layer_matches_concatenated_linear():
         assert torch.allclose(
             layer(atom_fea, nbr_fea, nbr_fea_idx), expected, atol=1e-5
         )
+
+
+def test_training_gradient_matches_v101():
+    """Keep the v1.0.1 projection order, including the backward accumulation."""
+    torch.manual_seed(42)
+    layer = ConvLayer(8, 4)
+    atoms = torch.randn(10, 8, requires_grad=True)
+    bonds = torch.randn(10, 12, 4)
+    indices = torch.randint(10, (10, 12))
+    inputs = (atoms, *layer.parameters())
+
+    # Independent reference from the released ConvLayer.
+    center, neighbor, bond = layer.fc_full.weight.split([8, 8, 4], dim=1)
+    gathered = F.linear(atoms, neighbor).index_select(0, indices.flatten())
+    pairs = (
+        F.linear(atoms, center, layer.fc_full.bias)[:, None]
+        + gathered.view(10, 12, 16)
+        + F.linear(bonds, bond)
+    )
+    gate, core = layer.bn1(pairs.view(-1, 16)).view(10, 12, 16).chunk(2, dim=2)
+    messages = (torch.sigmoid(gate) * F.softplus(core)).sum(1)
+    reference = F.softplus(atoms + layer.bn2(messages))
+    expected = torch.autograd.grad(reference.sum(), inputs)
+    actual = torch.autograd.grad(layer(atoms, bonds, indices).sum(), inputs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -238,6 +270,21 @@ def test_metrics_text_scales_squared_units():
     assert "MAE}: 3.000" in text and "RMSE}: 3.000" in text and "MSE}: 9.000" in text
 
 
+def test_metrics_avoid_integer_overflow():
+    df = pd.DataFrame({"true": [50_000, 50_000], "pred": [0, 0]}, dtype="int32")
+    assert "RMSE}: 50000.000" in metrics_text(df, metrics=("rmse",))
+
+
+def test_parity_line_preserves_data_limits():
+    from matplotlib.figure import Figure
+
+    df = pd.DataFrame({"true": [10, 11], "pred": [10.1, 10.9]})
+    ax = Figure().subplots()
+    plot_hexbin(df, "Actual", "Predicted", ax=ax)
+    assert ax.get_xlim()[0] > 9
+    assert ax.get_ylim()[0] > 9
+
+
 def test_literal_cif_ids_survive_generation_and_split(tmp_path):
     ids = ["001", "1", "NA", "Si.1", "Si.2", "a,b"]
     for cif_id in ids:
@@ -293,6 +340,31 @@ def test_cli_split_and_epoch_validation():
             parse_arguments(parser, [*base, flag, value])
     with pytest.raises(ValueError, match="Validation set is empty"):
         load_datasets(parse_arguments(parser, [*base, "--valid-ratio", "0.01"]))
+
+
+def test_cli_training_options():
+    parser = cgcnn_tr.build_parser()
+    common = ["--full-set", str(SAMPLE), "--device", "cpu"]
+    current = parse_arguments(
+        parser, [*common, "--epochs", "2", "-b", "8", "--lr", "0.02"]
+    )
+    legacy = parse_arguments(
+        parser, [*common, "--epoch", "2", "-bs", "8", "-lr", "0.02"]
+    )
+    assert current == legacy
+    for option, value in [
+        ("--batch-size", "0"),
+        ("--workers", "-1"),
+        ("--device", "invalid"),
+    ]:
+        with pytest.raises(SystemExit):
+            parse_arguments(parser, [*common, option, value])
+
+
+def test_target_out_of_float32_range(tmp_path):
+    (tmp_path / "id_prop.csv").write_text("sample,1e40\n")
+    with pytest.raises(ValueError, match="float32"):
+        CIFData(tmp_path)
 
 
 def test_cli_requires_validation_labels_but_allows_unlabelled_test_data(tmp_path):

@@ -28,6 +28,7 @@ pip install git+https://github.com/jcwang587/cgcnn2@main
 
 The package requires the following dependencies:
 
+- [filelock](https://py-filelock.readthedocs.io/)
 - [matplotlib](https://matplotlib.org/)
 - [NumPy](https://numpy.org/)
 - [pandas](https://pandas.pydata.org/)

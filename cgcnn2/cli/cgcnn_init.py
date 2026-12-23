@@ -1,66 +1,36 @@
-import glob
-import importlib.resources as resources
-import logging
-import os
-import shutil
-import sys
+"""Prepare a CIF directory for CGCNN."""
 
-from cgcnn2.utils import id_prop_gen
+import argparse
+from importlib.resources import files
+from pathlib import Path
 
 
-def atom_gen():
-    """
-    Copies the `atom_init.json` asset from the cgcnn2 package's asset folder to
-    the current working directory.
-
-    The file is expected to be located at:
-      `cgcnn2/asset/atom_init.json`
-    within the installed package.
-    """
-
-    if os.path.exists("atom_init.json"):
-        answer = (
-            input(
-                "atom_init.json already exists in the current directory. Overwrite? (y/n): "
-            )
-            .strip()
-            .lower()
-        )
-        if answer not in ("y", "yes"):
-            return
-
-    try:
-        source = resources.files("cgcnn2") / "asset" / "atom_init.json"
-        with resources.as_file(source) as src_path:
-            dest_path = os.path.join(os.getcwd(), "atom_init.json")
-            shutil.copy(src_path, dest_path)
-    except Exception as e:
-        logging.error(f"Failed to copy atom_init.json: {e}")
-        sys.exit(1)
+def _confirm(path: Path) -> bool:
+    if not path.exists():
+        return True
+    answer = input(f"{path} already exists. Overwrite? (y/n) ")
+    return answer.strip().lower() in ("y", "yes")
 
 
-def id_gen():
-    """
-    Generates an `id_prop.csv` file in the current working directory.
+def atom_gen() -> None:
+    """Copy the bundled atom features to atom_init.json in the current directory."""
+    argparse.ArgumentParser(description=atom_gen.__doc__).parse_args()
+    path = Path("atom_init.json")
+    if _confirm(path):
+        source = files("cgcnn2") / "asset" / path.name
+        try:
+            path.write_bytes(source.read_bytes())
+        except OSError as exc:
+            raise SystemExit(f"Could not copy {path}: {exc}") from exc
 
-    This function creates a CSV file with two columns: `id` (derived from CIF filenames)
-    and `prop` (set to 0 for all entries).
-    """
 
-    if os.path.exists("id_prop.csv"):
-        answer = (
-            input(
-                "id_prop.csv already exists in the current directory. Overwrite? (y/n): "
-            )
-            .strip()
-            .lower()
-        )
-        if answer not in ("y", "yes"):
-            return
+def id_gen() -> None:
+    """Write id_prop.csv with each CIF filename stem and a placeholder target of 0."""
+    argparse.ArgumentParser(description=id_gen.__doc__).parse_args()
+    if _confirm(Path("id_prop.csv")):
+        from cgcnn2.utils import id_prop_gen
 
-    if not glob.glob("*.cif"):
-        logging.error("No CIF files found in the current directory.")
-        sys.exit(1)
-
-    dest_path = os.path.join(os.getcwd())
-    id_prop_gen(dest_path)
+        try:
+            id_prop_gen(".")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc

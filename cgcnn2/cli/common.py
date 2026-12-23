@@ -1,63 +1,18 @@
-"""Argument groups, dataset loading and DataLoader construction shared by the CLIs."""
+"""Shared command-line options and training workflow."""
 
 import argparse
 import logging
 import math
 import os
+from pathlib import Path
+from pprint import pformat
 
 import torch
 from torch.utils.data import DataLoader
 
 from cgcnn2.data import CIFData, collate_pool, full_set_split
-
-
-def add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
-    group = parser.add_argument_group("dataset")
-    group.add_argument(
-        "-as",
-        "--full-set",
-        help="Directory with the CIF files of the whole dataset, split by the ratios below.",
-    )
-    group.add_argument(
-        "-trs", "--train-set", help="Directory with the CIF files of the training set."
-    )
-    group.add_argument(
-        "-vs", "--valid-set", help="Directory with the CIF files of the validation set."
-    )
-    group.add_argument(
-        "-ts", "--test-set", help="Directory with the CIF files of the test set."
-    )
-    group.add_argument(
-        "-trr",
-        "--train-ratio",
-        default=0.6,
-        type=float,
-        help="Fraction of the full set used for training. Default: 0.6",
-    )
-    group.add_argument(
-        "-vr",
-        "--valid-ratio",
-        default=0.2,
-        type=float,
-        help="Fraction of the full set used for validation. Default: 0.2",
-    )
-    group.add_argument(
-        "-tr",
-        "--test-ratio",
-        type=float,
-        help="Expected test fraction. Defaults to the remainder after training and validation.",
-    )
-    group.add_argument(
-        "-trfs",
-        "--train-force-set",
-        help="Directory with CIF files that are all added to the training set when a full set is split.",
-    )
-    group.add_argument(
-        "-cs",
-        "--cache-size",
-        type=int,
-        help="Number of parsed training crystals kept in memory. Default: all; 0 disables the cache.",
-    )
+from cgcnn2.model import CrystalGraphConvNet
+from cgcnn2.utils import cgcnn_test, setup_logging, train
 
 
 def _epoch_count(value: str) -> int:
@@ -68,110 +23,133 @@ def _epoch_count(value: str) -> int:
     return int(count)
 
 
-def add_training_arguments(parser: argparse.ArgumentParser) -> argparse._ArgumentGroup:
+def training_parser(description: str | None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
+    data = parser.add_argument_group(
+        "dataset",
+        "Use --full-set or supply all three split directories. The test set takes the remaining fraction.",
+    )
+    data.add_argument("--full-set", "-as", help="Dataset directory to split.")
+    data.add_argument("--train-set", "-trs", help="Training directory.")
+    data.add_argument("--valid-set", "-vs", help="Validation directory.")
+    data.add_argument("--test-set", "-ts", help="Test directory.")
+    data.add_argument(
+        "--train-ratio",
+        "-trr",
+        type=float,
+        default=0.6,
+        help="Training fraction (0.6).",
+    )
+    data.add_argument(
+        "--valid-ratio",
+        "-vr",
+        type=float,
+        default=0.2,
+        help="Validation fraction (0.2).",
+    )
+    # Older job scripts may also specify the expected remainder.
+    data.add_argument("--test-ratio", "-tr", type=float, help=argparse.SUPPRESS)
+    data.add_argument(
+        "--cache-size",
+        "-cs",
+        type=int,
+        help="Training graphs to cache (all by default, 0 disables).",
+    )
+
     group = parser.add_argument_group("training")
     group.add_argument(
         "-e",
+        "--epochs",
         "--epoch",
+        dest="epoch",
+        type=_epoch_count,
         default=1000,
-        type=_epoch_count,
-        help="Number of epochs. Default: 1000",
+        help="Maximum epochs (default %(default)s).",
     )
     group.add_argument(
-        "-sp",
         "--stop-patience",
+        "-sp",
         type=_epoch_count,
-        help="Epochs without validation improvement before training stops. Default: no early stopping",
+        help="Stop after N epochs without improvement (default off).",
     )
     group.add_argument(
-        "-lrp",
         "--lr-patience",
-        default=0,
+        "-lrp",
         type=_epoch_count,
-        help="Epochs without validation improvement before the learning rate is reduced. Default: 0 (no scheduler)",
+        default=0,
+        help="Reduce the learning rate after a plateau (0 disables).",
     )
     group.add_argument(
-        "-lrf",
-        "--lr-factor",
-        default=0.5,
-        type=float,
-        help="Factor applied to the learning rate when it is reduced. Default: 0.5",
+        "--lr-factor", "-lrf", type=float, default=0.5, help="Rate multiplier (0.5)."
     )
     group.add_argument(
-        "-bt",
-        "--bias-temperature",
-        default=-1.0,
-        type=float,
-        help="If > 0, weight each error by exp(-target / bias_temperature) in the loss and in the validation MAE, favouring low-energy structures. Default: off",
-    )
-    group.add_argument(
-        "-rs",
         "--random-seed",
-        default=42,
+        "-rs",
         type=int,
-        help="Seed of the weight initialization and the batch order; the split of --full-set does not depend on it. Default: 42",
+        default=42,
+        help="Seed for weights and batch order (default %(default)s). The split uses a fixed seed.",
     )
-    return group
+    add_runtime_arguments(parser)
+    advanced = parser.add_argument_group("specialized training")
+    advanced.add_argument(
+        "--train-force-set",
+        "-trfs",
+        help="Include every CIF from this directory in the training split.",
+    )
+    advanced.add_argument(
+        "--bias-temperature",
+        "-bt",
+        type=float,
+        default=-1.0,
+        help="Weight loss and validation errors by exp(-target / temperature) for positive temperatures.",
+    )
+    return parser
 
 
 def add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("runtime and output")
     group.add_argument(
-        "--device",
-        help="Torch device, e.g. cpu, cuda, cuda:1 or mps. Default: cuda if available, else cpu",
+        "--device", help="Torch device (default cuda if available, else cpu)."
     )
     group.add_argument(
-        "-bs",
+        "-b",
         "--batch-size",
+        "-bs",
+        type=int,
         default=256,
-        type=int,
-        help="Crystals per batch. Default: 256",
+        help="Crystals per batch (256).",
     )
     group.add_argument(
-        "-j",
-        "--workers",
-        default=0,
-        type=int,
-        help="DataLoader worker processes. Default: 0",
+        "-j", "--workers", type=int, default=0, help="DataLoader workers (default 0)."
     )
     group.add_argument(
-        "-ji",
         "--job-id",
+        "-ji",
         default=str(os.getpid()),
-        help="Suffix of the output folder output_<job-id>. Default: the process ID",
-    )
-    group.add_argument(
-        "-al",
-        "--axis-limits",
-        nargs=2,
-        type=float,
-        metavar=("MIN", "MAX"),
-        help="Also save a parity plot clipped to this range of true values",
-    )
-    group.add_argument(
-        "-x",
-        "--xlabel",
-        default="Actual",
-        help="x-axis label of the parity plot. Default: Actual",
-    )
-    group.add_argument(
-        "-y",
-        "--ylabel",
-        default="Predicted",
-        help="y-axis label of the parity plot. Default: Predicted",
+        help="Suffix of output_<job-id> (default process ID).",
     )
 
 
 def parse_arguments(
     parser: argparse.ArgumentParser, argv: list[str] | None = None
 ) -> argparse.Namespace:
-    """Parse `argv` (default `sys.argv[1:]`) and resolve the torch device."""
+    """Check command-line arguments before any data loading or training."""
     args = parser.parse_args(argv)
-    args.device = torch.device(
-        args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    )
+    try:
+        args.device = torch.device(
+            args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    if (
+        args.device.type == "cuda"
+        and (args.device.index or 0) >= torch.cuda.device_count()
+    ):
+        parser.error(f"CUDA device {args.device} is unavailable")
+    if args.batch_size < 1 or args.workers < 0:
+        parser.error("--batch-size must be positive and --workers must be nonnegative")
     if hasattr(args, "epoch") and args.epoch < 1:
-        parser.error("--epoch must be at least 1")
+        parser.error("--epochs must be at least 1")
     if args.full_set and hasattr(args, "train_ratio"):
         remainder = 1 - (args.train_ratio + args.valid_ratio)
         if args.test_ratio is None:
@@ -183,22 +161,26 @@ def parse_arguments(
             parser.error(
                 "Test ratio must be positive and all three ratios must sum to 1."
             )
+    setup_logging()
+    logging.info("Parsed arguments:\n%s", pformat(vars(args)))
     return args
 
 
 def load_datasets(args: argparse.Namespace) -> tuple[CIFData, CIFData, CIFData]:
-    """Training, validation and test datasets from three directories or a split full set."""
-    if args.full_set and not (args.train_set or args.valid_set or args.test_set):
+    """Use three directories or split one full dataset."""
+    directories = args.train_set, args.valid_set, args.test_set
+    if args.full_set and not any(directories):
         train_dir, valid_dir, test_dir = full_set_split(
             args.full_set, args.train_ratio, args.valid_ratio, args.train_force_set
         )
-    elif args.train_set and args.valid_set and args.test_set and not args.full_set:
+    elif all(directories) and not args.full_set:
         if args.train_force_set:
             raise SystemExit("--train-force-set requires --full-set.")
-        train_dir, valid_dir, test_dir = args.train_set, args.valid_set, args.test_set
+        train_dir, valid_dir, test_dir = directories
     else:
-        parser_error = "Provide either --full-set or all of --train-set, --valid-set and --test-set."
-        raise SystemExit(parser_error)
+        raise SystemExit(
+            "Provide either --full-set or all of --train-set, --valid-set and --test-set."
+        )
     datasets = (
         CIFData(train_dir, cache_size=args.cache_size),
         CIFData(valid_dir),
@@ -227,16 +209,41 @@ def make_loader(
     )
 
 
-def make_scheduler(
-    optimizer: torch.optim.Optimizer, args: argparse.Namespace
-) -> torch.optim.lr_scheduler.ReduceLROnPlateau | None:
-    """ReduceLROnPlateau when --lr-patience is positive, else None."""
-    if args.lr_patience <= 0:
-        return None
-    patience = args.lr_patience
-    logging.info(
-        f"[Scheduler] ReduceLROnPlateau: factor={args.lr_factor}, patience={patience}"
+def run_training(
+    args: argparse.Namespace,
+    datasets: tuple[CIFData, CIFData, CIFData],
+    model: CrystalGraphConvNet,
+    optimizer: torch.optim.Optimizer,
+    checkpoint_args: dict,
+    target_stats: tuple[float, float],
+) -> None:
+    """Train or fine-tune, then evaluate the best checkpoint on the test set."""
+    training, validation, test = datasets
+    output = Path(f"output_{args.job_id}")
+    output.mkdir(parents=True, exist_ok=True)
+    scheduler = None
+    if args.lr_patience:
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, factor=args.lr_factor, patience=args.lr_patience
+        )
+    train(
+        model,
+        make_loader(training, args, shuffle=True),
+        make_loader(validation, args),
+        optimizer,
+        args.device,
+        epochs=args.epoch,
+        checkpoint_path=str(output / "best_model.ckpt"),
+        checkpoint_args=checkpoint_args,
+        target_stats=target_stats,
+        scheduler=scheduler,
+        stop_patience=args.stop_patience or None,
+        bias_temperature=args.bias_temperature,
     )
-    return torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=args.lr_factor, patience=patience
+    cgcnn_test(
+        model,
+        make_loader(test, args),
+        args.device,
+        results_file=str(output / "test_results.csv"),
+        plot_file=str(output / "parity_plot.png"),
     )

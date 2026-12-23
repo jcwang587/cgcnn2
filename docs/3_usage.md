@@ -1,8 +1,22 @@
 # Usage
 
-## Basic Usage
+## Command line
 
-Here's a basic tutorial on going through the prediction script using the functions provided by the package.
+Run these examples from the repository root. Each job writes its results to `output_<job-id>/`.
+
+```bash
+cgcnn-tr --full-set examples/data/sample-regression --epochs 10 --lr 0.01 --job-id train
+cgcnn-pr --model-path output_train/best_model.ckpt --full-set examples/data/sample-regression --job-id predict
+cgcnn-ft --model-path output_train/best_model.ckpt --full-set examples/data/sample-regression --epochs 5 --job-id tune
+```
+
+The sample demonstrates the commands. Use an independent test set to assess generalization. Run each command with `--help` for its options. Use `atom-gen` inside a dataset directory to copy the bundled features. `id-gen` creates placeholder targets of zero. Replace those values before training, or omit `id_prop.csv` for unlabeled prediction.
+
+For a single prediction pass over many CIF files, try `cgcnn-pr` with `--workers 4` (`num_workers=4` in `cgcnn_pred`). Workers parse CIFs and build graphs in parallel on the CPU. Compare the total runtime with the default of 0 on your machine. Each worker starts a separate process with its own cache, so keep 0 for small datasets or to reuse cached graphs across models or training epochs.
+
+The CLIs still generate a parity plot when every target is available. In v1.1, remove `--axis-limits` (`-al`), `--xlabel` (`-x`) and `--ylabel` (`-y`) from shell scripts. For custom plots, pass `axis_limits`, `xlabel` and `ylabel` to the Python function `cgcnn_test`. Use complete option names or listed aliases in commands. The parser rejects abbreviated long options.
+
+## Python API
 
 ### 1. Importing the package
 
@@ -93,41 +107,59 @@ predictions, descriptors = cgcnn_pred(
 
 Both arrays follow the order of `id_prop.csv`, or the sorted IDs of the CIF files when there is none.
 
-## Training Options
+### Reuse graphs across models
 
-Training and validation require finite targets. When splitting `--full-set`, choose ratios that leave at least one structure in each set. The test set receives the remainder. If you specify `--test-ratio`, the three ratios must sum to 1. Additional structures in `--train-force-set` must have IDs distinct from those in `--full-set`.
+Pass the same `CIFData` object to multiple models to build each graph once. Keep the default `num_workers=0` to share the cache in the current process.
 
-During fine-tuning, `--train-last-fc` applies `--lr-fc` and any requested `--reset` only to the output layer. The remaining layers still use `--lr-non-fc` (default 0.001).
+```python
+from cgcnn2.data import CIFData
+from cgcnn2.pretrained_models import BAND_GAP_MODEL, FORMATION_ENERGY_MODEL
+from cgcnn2.utils import cgcnn_pred
 
-You can view the training hyperparameters by using the `--help` flag with both the `cgcnn-tr` and `cgcnn-ft` commands.
-Most of the hyperparameters are shared between these two scripts, including:
+data = CIFData("examples/data/sample-regression")
+energy, _ = cgcnn_pred(FORMATION_ENERGY_MODEL, data)
+gap, _ = cgcnn_pred(BAND_GAP_MODEL, data)
+```
 
-- `batch-size`: Specifies the number of samples that are grouped together and processed in one forward/backward pass during both training and fine-tuning. At each step, the DataLoader will pull `batch-size` examples from the dataset, feed them through the model, compute the loss, and then perform a gradient update. Choosing the right `batch-size` involves a trade-off between memory usage, computational efficiency, and optimization dynamics.
-  By default, we set `batch-size = 256` as a balance between speed and memory requirements on modern GPUs. If you run into OOM errors, try reducing this value; if you have excess memory and want to speed up training, experiment with increasing it.
+For structures already in memory, use `CIFData(structure)` or `CIFData(structures)`. Each pymatgen `Structure` must be nonempty with fully ordered sites. The dataset uses the bundled atom features, preserves sequence order and assigns positional IDs and NaN targets. Create a new dataset after changing any input. Use `cache_size=0` to disable caching or set a positive limit for large datasets.
 
-- `learning-rate`: Determines the step size used by the optimizer to update model weights at each gradient step. A higher learning rate makes larger jumps in parameter space, potentially speeding up initial convergence but risking instability or divergence. A lower rate yields more precise, stable updates at the cost of slower training. By default, we set learning-rate = 1e-2 as a good starting point for most graph-based models. If loss oscillates or diverges, try reducing it; if training stalls, consider increasing it or adding a scheduler.
+Use the same input representation, site order, device and batch size when comparing results. A CIF round trip can change coordinates or the order of equidistant sites, including which neighbors fill the last slot. Different batch sizes and devices can also produce small floating-point differences.
 
-- `epoch`: Specifies how many epochs the training loop will make over the entire dataset during both training and fine-tuning. More epochs give the model more opportunities to learn but increase total runtime and can lead to overfitting if too many are used. The default is `epoch = 1000`. Monitor your validation loss and use early stopping if you observe that performance plateaus.
+To reuse graphs in a later session, save a snapshot and pass the loaded list to `cgcnn_pred`. Only load trusted snapshots. `cgcnn_pred` checks the CPU tensors, graph dimensions and local neighbor indices before batching. The list does not identify the atom feature table or cutoff. Rebuild it whenever structures, atom features or graph settings change.
 
-- `device`: The torch device used for the model, e.g. `cpu`, `cuda`, `cuda:1` or `mps`. By default `cuda` is used when it is available, otherwise `cpu`.
+```python
+import torch
 
-### Targets and Checkpoints
+torch.save(list(data), "graphs.pt")
+graphs = torch.load("graphs.pt", weights_only=True, map_location="cpu", mmap=True)
+energy, _ = cgcnn_pred(FORMATION_ENERGY_MODEL, graphs)
+```
 
-Targets are standardized internally with the mean and standard deviation of the training set, so one learning rate suits properties of any unit and scale. The loss is the mean squared error on the standardized targets. After every epoch the model is evaluated on the validation set, and the checkpoint with the lowest validation MAE is kept. The statistics are folded into the output layer of the saved checkpoint, so a checkpoint predicts directly in the units of your data and needs nothing else at prediction time.
+Graph construction uses pymatgen on the CPU. With CUDA-enabled PyTorch, pass `device="cuda"` to `cgcnn_pred` to run the model on the GPU. Shared graphs stay in CPU memory and can be reused on either device.
 
-With `--bias-temperature`, every error in the loss and in the validation MAE is weighted by `exp(-target / bias_temperature)`, which favors structures with low targets such as low energies. The checkpoint is then selected by this weighted MAE.
+## Training options
 
-### Early Stopping
+Use `--full-set` for a reproducible split with a fixed seed of 0. Training receives 60% and validation 20% by default. The test set receives the remainder. Adjust `--train-ratio` and `--valid-ratio` to leave at least one structure in each set. Older scripts can supply `--test-ratio` as a consistency check. Alternatively, pass `--train-set`, `--valid-set` and `--test-set` together.
 
-Both the training and fine-tuning scripts implement an early stopping strategy that halts training when the validation MAE has not reached a new best for a specified number of consecutive epochs.
+| Option                         | Effect                                                                                                                                                                                       |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-e`, `--epochs`               | Train for up to 1,000 epochs by default. The original `--epoch` spelling still works.                                                                                                        |
+| `-b`, `--batch-size`           | Process 256 crystals per batch by default. Reduce this value if device memory is limited. Batch normalization requires at least two atoms per training batch, including the final batch.     |
+| `--device`                     | Choose a PyTorch device such as `cpu`, `cuda`, `cuda:1` or `mps`. The default is CUDA when available and CPU otherwise.                                                                      |
+| `-j`, `--workers`              | Use 0 workers by default so cached graphs remain available in the main process.                                                                                                              |
+| `--random-seed`                | Seed weight initialization and batch order. The default is 42.                                                                                                                               |
+| `--lr`, `--learning-rate`      | Set the Adam learning rate for `cgcnn-tr`. The default is 0.01.                                                                                                                              |
+| `--lr-fc`, `--lr-non-fc`       | For `cgcnn-ft`, use 0.01 for selected fully connected layers and 0.001 for the other layers by default.                                                                                      |
+| `--stop-patience`              | Stop after the specified number of epochs without an improvement in validation MAE. Disabled by default.                                                                                     |
+| `--lr-patience`, `--lr-factor` | Positive patience enables [ReduceLROnPlateau](https://docs.pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.ReduceLROnPlateau.html). The learning rate multiplier defaults to 0.5. |
 
-- `stop-patience`: Defines how many consecutive epochs without a new best validation MAE are allowed before training is terminated. Default is `None`, which means no early stopping.
+During fine-tuning, `--train-last-fc` applies `--lr-fc` and any requested `--reset` only to the output layer. The remaining layers still train at `--lr-non-fc`.
 
-### Learning Rate Scheduler
+### Targets and checkpoints
 
-There is a learning rate scheduler for the training and finetuning scripts, which applies the `ReduceLROnPlateau` strategy. The default parameters are:
+Training and validation require finite targets. The training targets must vary. The model minimizes the mean squared error of targets standardized using the training mean and standard deviation. After each epoch, the validation MAE determines whether to save the checkpoint. The output layer of the saved model incorporates the target statistics so that predictions are in the original units.
 
-- `factor`: The factor by which the learning rate will be reduced. `new_lr = lr * factor`
-- `patience`: How many epochs to wait before reducing the learning rate.
+### Specialized training
 
-You can check more details in the [PyTorch documentation](https://docs.pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.ReduceLROnPlateau.html).
+- `--train-force-set` adds all structures in another directory to the training portion of `--full-set`. The directories must have distinct IDs.
+- A positive `--bias-temperature` weights both the training loss and validation errors by `exp(-target / bias_temperature)`. This favors structures with low targets such as low energies. Checkpoint selection then uses the weighted MAE.
